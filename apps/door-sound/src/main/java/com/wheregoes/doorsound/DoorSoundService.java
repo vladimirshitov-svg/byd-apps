@@ -37,6 +37,21 @@ public class DoorSoundService extends Service {
     static final String KEY_LAST_EVENT = "last_event";
     static final int DEFAULT_VOLUME = 10;
 
+    // ---- endless AVAS loop (runs inside the service, so it survives closing the app)
+
+    static final String ACTION_LOOP_START = "com.wheregoes.doorsound.LOOP_START";
+    static final String ACTION_LOOP_STOP = "com.wheregoes.doorsound.LOOP_STOP";
+    static final String EXTRA_PATTERN = "pattern";
+    static final String EXTRA_GAP_MS = "gap_ms";
+    /** Saved so the loop comes back by itself after the system kills and restarts the service. */
+    static final String KEY_LOOP_ON = "loop_on";
+    static final String KEY_LOOP_PATTERN = "loop_pattern";
+    static final String KEY_LOOP_GAP_MS = "loop_gap_ms";
+    /** How often the loop checks that its thread is alive and renews the wake lock. */
+    private static final long LOOP_KEEPALIVE_MS = 10_000L;
+
+    static volatile boolean sLoopActive = false;
+
     /**
      * Held only long enough to outlive a sound. The old code acquired with no
      * timeout and released only in onDestroy, which a kill skips -- so a killed
@@ -109,6 +124,9 @@ public class DoorSoundService extends Service {
     private int maxStreamVolume = 15;
     private int retryAttempt = 0;
 
+    private int loopPattern = -1;
+    private int loopGapMs = 1000;
+
     private HandlerThread ioThread;
     private Handler io;
     /**
@@ -127,6 +145,7 @@ public class DoorSoundService extends Service {
     private final Runnable registerRetry = this::registerBodyworkListener;
     /** Method reference, not an anonymous class: d8 8.2.2 cannot dex those. */
     private final Runnable pollTick = this::pollAndReschedule;
+    private final Runnable loopKeepAlive = this::loopKeepAliveTick;
 
     public static boolean isRunning() {
         return sRunning;
@@ -154,6 +173,14 @@ public class DoorSoundService extends Service {
         scheduleRestarter();
         sStartedAtMs = System.currentTimeMillis();
         sRunning = true;
+
+        // The loop was on when the service died (kill, reboot): bring it back.
+        SharedPreferences prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
+        if (prefs.getBoolean(KEY_LOOP_ON, false)) {
+            log("loop: resuming after restart");
+            startLoop(prefs.getInt(KEY_LOOP_PATTERN, AvasPlayer.PATTERN_NONE),
+                    prefs.getInt(KEY_LOOP_GAP_MS, 1000));
+        }
         log("=== Service onCreate COMPLETE ===");
     }
 
@@ -163,6 +190,15 @@ public class DoorSoundService extends Service {
         // after changing KEY_PARK_WATCH_MIN, and a window armed under the old
         // value would otherwise hold until the next vehicle event.
         armWatch();
+        if (intent != null && intent.getAction() != null) {
+            String action = intent.getAction();
+            if (ACTION_LOOP_START.equals(action)) {
+                startLoop(intent.getIntExtra(EXTRA_PATTERN, AvasPlayer.PATTERN_NONE),
+                        intent.getIntExtra(EXTRA_GAP_MS, 1000));
+            } else if (ACTION_LOOP_STOP.equals(action)) {
+                stopLoop();
+            }
+        }
         return START_STICKY;
     }
 
@@ -174,6 +210,10 @@ public class DoorSoundService extends Service {
     @Override
     public void onDestroy() {
         sRunning = false;
+        sLoopActive = false;
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(loopKeepAlive);
+        }
         if (io != null) {
             io.removeCallbacksAndMessages(null);
         }
@@ -187,6 +227,60 @@ public class DoorSoundService extends Service {
             ioThread.quitSafely();
         }
         super.onDestroy();
+    }
+
+    // ------------------------------------------------------------ endless loop
+
+    private void startLoop(int pattern, int gapMs) {
+        if (pattern < 0 || avasPlayer == null || !avasPlayer.isAvailable()) {
+            log("loop: cannot start (pattern=" + pattern + ", AVAS available="
+                    + sAvasAvailable + ")");
+            stopLoop();
+            return;
+        }
+        loopPattern = pattern;
+        loopGapMs = Math.max(gapMs, 100);
+        getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit()
+                .putBoolean(KEY_LOOP_ON, true)
+                .putInt(KEY_LOOP_PATTERN, loopPattern)
+                .putInt(KEY_LOOP_GAP_MS, loopGapMs)
+                .apply();
+        sLoopActive = true;
+        acquireWakeLock();
+        avasPlayer.playLoop(loopPattern, loopGapMs);
+        mainHandler.removeCallbacks(loopKeepAlive);
+        mainHandler.postDelayed(loopKeepAlive, LOOP_KEEPALIVE_MS);
+        log("loop: started, pattern=" + loopPattern + " gap=" + loopGapMs + "ms");
+    }
+
+    private void stopLoop() {
+        boolean wasActive = sLoopActive;
+        sLoopActive = false;
+        mainHandler.removeCallbacks(loopKeepAlive);
+        SharedPreferences prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
+        prefs.edit().putBoolean(KEY_LOOP_ON, false).apply();
+        if (wasActive && avasPlayer != null) {
+            avasPlayer.stop();
+        }
+        log("loop: stopped");
+        // The service may exist only for the loop (master switch off): then it
+        // has nothing left to do.
+        if (!prefs.getBoolean(KEY_ENABLED, false)) {
+            stopSelf();
+        }
+    }
+
+    /** main thread. Keeps the CPU awake and revives the loop thread if it ever died. */
+    private void loopKeepAliveTick() {
+        if (!sLoopActive) {
+            return;
+        }
+        acquireWakeLock();
+        if (avasPlayer != null && !avasPlayer.isPlaying()) {
+            log("loop: player was not running, restarting");
+            avasPlayer.playLoop(loopPattern, loopGapMs);
+        }
+        mainHandler.postDelayed(loopKeepAlive, LOOP_KEEPALIVE_MS);
     }
 
     // ------------------------------------------------------------ notification
@@ -270,7 +364,9 @@ public class DoorSoundService extends Service {
             return;
         }
         long realNow = SystemClock.elapsedRealtime();
-        if (realNow > watchUntilRealtimeMs) {
+        // While the loop runs the wake lock belongs to the loop, so a closed
+        // watch window must not release it.
+        if (realNow > watchUntilRealtimeMs && !sLoopActive) {
             log("poll: watch window closed, pushed events only");
             releaseWakeLock();
             return;
@@ -425,6 +521,12 @@ public class DoorSoundService extends Service {
     private void playPatternIfEnabled(SoundEvent event) {
         SharedPreferences prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
         if (!prefs.getBoolean(KEY_ENABLED, false)) {
+            return;
+        }
+        if (sLoopActive) {
+            // The endless loop owns the exterior speaker; a one-shot pattern
+            // would cut it off.
+            log("  loop is running, no AVAS pattern for this event");
             return;
         }
         if (!prefs.getBoolean(event.outsideEnabledKey, false)) {

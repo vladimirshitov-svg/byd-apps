@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.ArrayAdapter;
@@ -36,6 +37,9 @@ public class MainActivity extends Activity {
     /** Cards per row in the event grid; eight events over two rows. */
     private static final int COLUMNS = 4;
 
+    private static final String KEY_LOOP_POS = "loop_pos";
+    private static final int[] GAP_CHOICES_MS = {300, 1000, 2000, 3000, 5000};
+
     private View contentInside;
     private View contentOutside;
     private TextView tabInside;
@@ -51,6 +55,10 @@ public class MainActivity extends Activity {
     private Runnable refreshRunnable;
     private AvasPlayer avasPlayer;
     private SharedPreferences prefs;
+
+    private Button loopButton;
+    private Button loopGapButton;
+    private Spinner loopSpinner;
 
     private final View[] insideCards = new View[SoundEvent.VALUES.length];
     private final View[] outsideCards = new View[SoundEvent.VALUES.length];
@@ -86,6 +94,9 @@ public class MainActivity extends Activity {
             if (checked) {
                 startForegroundService(new Intent(this, DoorSoundService.class));
             } else {
+                // Stopping the service also ends the endless loop; make sure it
+                // does not come back by itself after a restart.
+                prefs.edit().putBoolean(DoorSoundService.KEY_LOOP_ON, false).apply();
                 stopService(new Intent(this, DoorSoundService.class));
             }
             syncMasterSwitch();
@@ -108,8 +119,13 @@ public class MainActivity extends Activity {
                 AutoStart.isAvailable(this) ? View.VISIBLE : View.GONE);
         updateAutostartLabel();
 
+        refreshHandler = new Handler(Looper.getMainLooper());
+        refreshRunnable = new StatusRefresher(this, refreshHandler);
+
         buildGrid((LinearLayout) contentInside, true, maxVolume);
         buildGrid((LinearLayout) contentOutside, false, maxVolume);
+        buildLoopPanel((LinearLayout) contentOutside);
+        updateLoopLabels();
 
         switchTab(true);
         syncMasterSwitch();
@@ -117,9 +133,6 @@ public class MainActivity extends Activity {
         updateFileLabels();
         refreshAllWarnings();
         updateStatus();
-
-        refreshHandler = new Handler(Looper.getMainLooper());
-        refreshRunnable = new StatusRefresher(this, refreshHandler);
     }
 
     @Override
@@ -137,6 +150,7 @@ public class MainActivity extends Activity {
         updateFileLabels();
         refreshAllWarnings();
         updateStatus();
+        updateLoopLabels();
         refreshHandler.postDelayed(refreshRunnable, StatusRefresher.INTERVAL_MS);
     }
 
@@ -149,9 +163,127 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (avasPlayer != null) {
+        // Only a preview started from this screen is stopped here. The endless
+        // loop lives in the service and must keep playing with the app closed;
+        // stop() would also mute the speaker, so it is not called unless needed.
+        if (avasPlayer != null && avasPlayer.isPlaying()) {
             avasPlayer.stop();
         }
+    }
+
+    // ------------------------------------------------------------- endless loop
+
+    /**
+     * Panel at the bottom of the "Outside speaker" tab: pick a melody, pick the
+     * pause between repeats, press play. The loop itself runs in the service,
+     * so it keeps going when the app is closed, until Stop is pressed.
+     */
+    private void buildLoopPanel(LinearLayout container) {
+        int space = getResources().getDimensionPixelSize(R.dimen.space_3);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.HORIZONTAL);
+        panel.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        pp.topMargin = space;
+        container.addView(panel, pp);
+
+        loopSpinner = new Spinner(this);
+        ArrayAdapter<CharSequence> adapter = ArrayAdapter.createFromResource(
+                this, R.array.pattern_names, R.layout.spinner_item);
+        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item);
+        loopSpinner.setAdapter(adapter);
+        loopSpinner.setSelection(prefs.getInt(KEY_LOOP_POS, AvasPlayer.PATTERN_DING_DONG + 1));
+        panel.addView(loopSpinner, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        loopGapButton = new Button(this);
+        loopGapButton.setOnClickListener(v -> cycleLoopGap());
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        gp.leftMargin = space;
+        panel.addView(loopGapButton, gp);
+
+        loopButton = new Button(this);
+        loopButton.setOnClickListener(v -> toggleLoop());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = space;
+        panel.addView(loopButton, lp);
+    }
+
+    private int loopGapMs() {
+        return prefs.getInt(DoorSoundService.KEY_LOOP_GAP_MS, 1000);
+    }
+
+    private boolean loopRunning() {
+        return DoorSoundService.sLoopActive;
+    }
+
+    private void sendLoopStart(int pattern, int gapMs) {
+        Intent intent = new Intent(this, DoorSoundService.class);
+        intent.setAction(DoorSoundService.ACTION_LOOP_START);
+        intent.putExtra(DoorSoundService.EXTRA_PATTERN, pattern);
+        intent.putExtra(DoorSoundService.EXTRA_GAP_MS, gapMs);
+        startForegroundService(intent);
+    }
+
+    private void toggleLoop() {
+        if (loopRunning()) {
+            Intent intent = new Intent(this, DoorSoundService.class);
+            intent.setAction(DoorSoundService.ACTION_LOOP_STOP);
+            startService(intent);
+            refreshLoopLabelsSoon();
+            return;
+        }
+        if (!avasPlayer.isAvailable()) {
+            Toast.makeText(this, "Нет доступа к AVAS", Toast.LENGTH_LONG).show();
+            return;
+        }
+        int pos = loopSpinner.getSelectedItemPosition();
+        if (pos < 1) {
+            Toast.makeText(this, "Выбери мелодию", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // A one-shot preview from this screen would fight the loop for the speaker.
+        if (avasPlayer.isPlaying()) {
+            avasPlayer.stop();
+        }
+        prefs.edit().putInt(KEY_LOOP_POS, pos).apply();
+        sendLoopStart(pos - 1, loopGapMs());
+        refreshLoopLabelsSoon();
+    }
+
+    private void cycleLoopGap() {
+        int current = loopGapMs();
+        int next = GAP_CHOICES_MS[0];
+        for (int i = 0; i < GAP_CHOICES_MS.length; i++) {
+            if (GAP_CHOICES_MS[i] == current) {
+                next = GAP_CHOICES_MS[(i + 1) % GAP_CHOICES_MS.length];
+                break;
+            }
+        }
+        prefs.edit().putInt(DoorSoundService.KEY_LOOP_GAP_MS, next).apply();
+        if (loopRunning()) {
+            sendLoopStart(loopSpinner.getSelectedItemPosition() - 1, next);
+        }
+        updateLoopLabels();
+    }
+
+    /** The service flips its flag a moment after the intent arrives. */
+    private void refreshLoopLabelsSoon() {
+        refreshHandler.postDelayed(this::updateLoopLabels, 700);
+    }
+
+    private void updateLoopLabels() {
+        if (loopButton == null || loopGapButton == null) {
+            return;
+        }
+        loopButton.setText(loopRunning() ? "■ Стоп" : "▶ Играть постоянно");
+        loopGapButton.setText("Пауза " + (loopGapMs() / 1000f) + " с");
     }
 
     // ------------------------------------------------------- parked-watch + autostart
@@ -319,9 +451,16 @@ public class MainActivity extends Activity {
         Button preview = card.findViewById(R.id.card_btn_preview);
         preview.setOnClickListener(v -> {
             int pattern = spinner.getSelectedItemPosition() - 1;
-            if (pattern >= 0 && avasPlayer != null) {
-                avasPlayer.play(pattern);
+            if (pattern < 0 || avasPlayer == null) {
+                return;
             }
+            // A preview ends by silencing the speaker, which would cut the loop.
+            if (loopRunning()) {
+                Toast.makeText(this, "Сначала останови постоянный звук",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            avasPlayer.play(pattern);
         });
     }
 
@@ -492,6 +631,8 @@ public class MainActivity extends Activity {
         } else {
             textLastEvent.setText(R.string.no_events_yet);
         }
+        // Keeps the loop button honest if the service died or was restarted.
+        updateLoopLabels();
     }
 
     private void requestStoragePermission() {

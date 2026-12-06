@@ -43,11 +43,21 @@ public class AvasPlayer {
         return mgr != null && setIntMethod != null;
     }
 
+    /** Plays the pattern once. */
     public void play(int pattern) {
+        start(pattern, false, 0);
+    }
+
+    /** Plays the pattern over and over until stop() is called, with gapMs of silence between passes. */
+    public void playLoop(int pattern, int gapMs) {
+        start(pattern, true, gapMs);
+    }
+
+    private void start(int pattern, boolean loop, int gapMs) {
         stop();
         if (pattern < 0 || !isAvailable()) return;
         playing = true;
-        playThread = new Thread(new PatternRunner(this, pattern));
+        playThread = new Thread(new PatternRunner(this, pattern, loop, gapMs));
         playThread.start();
     }
 

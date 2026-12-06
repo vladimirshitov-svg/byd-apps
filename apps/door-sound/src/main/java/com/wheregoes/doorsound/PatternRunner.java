@@ -3,45 +3,59 @@ package com.wheregoes.doorsound;
 class PatternRunner implements Runnable {
     private final AvasPlayer player;
     private final int pattern;
+    private final boolean loop;
+    private final int gapMs;
 
-    PatternRunner(AvasPlayer player, int pattern) {
+    PatternRunner(AvasPlayer player, int pattern, boolean loop, int gapMs) {
         this.player = player;
         this.pattern = pattern;
+        this.loop = loop;
+        this.gapMs = gapMs;
     }
 
     @Override
     public void run() {
         try {
-            switch (pattern) {
-                case AvasPlayer.PATTERN_DING_DONG:
-                    playDingDong();
-                    break;
-                case AvasPlayer.PATTERN_DONG_DING:
-                    playDongDing();
-                    break;
-                case AvasPlayer.PATTERN_TRIPLE_BEEP:
-                    playTripleBeep();
-                    break;
-                case AvasPlayer.PATTERN_RAPID_ALT:
-                    playRapidAlt();
-                    break;
-                case AvasPlayer.PATTERN_LONG_CHIME:
-                    playLongChime();
-                    break;
-                case AvasPlayer.PATTERN_SHOP_CHIME:
-                    playShopChime();
-                    break;
-                case AvasPlayer.PATTERN_ALARM:
-                    playAlarm();
-                    break;
-                case AvasPlayer.PATTERN_FANFARE:
-                    playFanfare();
-                    break;
-            }
+            do {
+                runOnce();
+                if (loop && player.isPlaying()) {
+                    player.fullStop();
+                    Thread.sleep(gapMs);
+                }
+            } while (loop && player.isPlaying());
         } catch (InterruptedException ignored) {
         } finally {
             player.fullStop();
             player.setPlayingDone();
+        }
+    }
+
+    private void runOnce() throws InterruptedException {
+        switch (pattern) {
+            case AvasPlayer.PATTERN_DING_DONG:
+                playDingDong();
+                break;
+            case AvasPlayer.PATTERN_DONG_DING:
+                playDongDing();
+                break;
+            case AvasPlayer.PATTERN_TRIPLE_BEEP:
+                playTripleBeep();
+                break;
+            case AvasPlayer.PATTERN_RAPID_ALT:
+                playRapidAlt();
+                break;
+            case AvasPlayer.PATTERN_LONG_CHIME:
+                playLongChime();
+                break;
+            case AvasPlayer.PATTERN_SHOP_CHIME:
+                playShopChime();
+                break;
+            case AvasPlayer.PATTERN_ALARM:
+                playAlarm();
+                break;
+            case AvasPlayer.PATTERN_FANFARE:
+                playFanfare();
+                break;
         }
     }
 
