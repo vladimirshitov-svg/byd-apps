@@ -23,13 +23,18 @@ jobs:
           mkdir -p "$HOME/.local/share/android/platform-29"
           curl -fsSL -o /tmp/platform-29.zip https://dl.google.com/android/repository/platform-29_r05.zip
           unzip -oj /tmp/platform-29.zip android-10/android.jar -d "$HOME/.local/share/android/platform-29"
-          - name: Link build tools to /usr/bin
+      - name: Link build tools to /usr/bin
         run: |
           BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
           echo "$BT" >> $GITHUB_PATH
           for t in aapt aapt2 d8 zipalign apksigner; do
             if [ -e "$BT/$t" ]; then sudo ln -sf "$BT/$t" /usr/bin/$t; fi
           done
+      - name: Build
+        run: |
+          cd apps/door-sound
+          chmod +x build.sh ../common/build-common.sh
+          ./build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: door-sound-apk
