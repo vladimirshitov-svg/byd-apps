@@ -56,7 +56,26 @@ class PatternRunner implements Runnable {
             case AvasPlayer.PATTERN_FANFARE:
                 playFanfare();
                 break;
+            case AvasPlayer.PATTERN_CUSTOM_1:
+                playCustom1();
+                break;
         }
+    }
+
+    private void playCustom1() throws InterruptedException {
+        player.enable();
+        Thread.sleep(100);
+        player.si(AvasPlayer.AVAH, 1);
+        tap(AvasPlayer.PITCH_A, 300);
+        tap(AvasPlayer.PITCH_B, 300);
+        tap(AvasPlayer.PITCH_B, 300);
+        tap(AvasPlayer.PITCH_A, 300);
+        rest(300);
+        tap(AvasPlayer.PITCH_B, 300);
+        tap(AvasPlayer.PITCH_A, 300);
+        tap(AvasPlayer.PITCH_A, 300);
+        tap(AvasPlayer.PITCH_B, 300);
+        rest(300);
     }
 
     private void playDingDong() throws InterruptedException {
@@ -152,6 +171,11 @@ class PatternRunner implements Runnable {
     private void note(int pitch, int ms) throws InterruptedException {
         player.si(AvasPlayer.TEST_AVAS, pitch);
         Thread.sleep(ms);
+    }
+
+    private void tap(int pitch, int ms) throws InterruptedException {
+        note(pitch, ms - 60);
+        rest(60);
     }
 
     private void rest(int ms) throws InterruptedException {

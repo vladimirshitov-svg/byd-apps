@@ -16,7 +16,8 @@ public class AvasPlayer {
     public static final int PATTERN_SHOP_CHIME = 5;
     public static final int PATTERN_ALARM = 6;
     public static final int PATTERN_FANFARE = 7;
-    public static final int PATTERN_COUNT = 8;
+    public static final int PATTERN_CUSTOM_1 = 8;
+    public static final int PATTERN_COUNT = 9;
 
     static final int D = 1002;
     static final int AVAH = 0x6E970010;
