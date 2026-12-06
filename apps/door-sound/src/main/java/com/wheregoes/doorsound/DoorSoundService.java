@@ -8,6 +8,7 @@ import android.app.Service;
 import android.app.job.JobInfo;
 import android.app.job.JobScheduler;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.hardware.bydauto.bodywork.BYDAutoBodyworkDevice;
@@ -23,6 +24,7 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.FileWriter;
+import java.lang.reflect.Method;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -51,6 +53,17 @@ public class DoorSoundService extends Service {
     private static final long LOOP_KEEPALIVE_MS = 10_000L;
 
     static volatile boolean sLoopActive = false;
+    /** True while the loop is armed but silenced because the car is over the speed limit. */
+    static volatile boolean sLoopPausedBySpeed = false;
+    static volatile double sLastSpeedKmh = -1;
+
+    /** 0 = no limit. The loop goes quiet at this speed and comes back below it. */
+    static final String KEY_SPEED_LIMIT = "loop_speed_limit_kmh";
+    static final int DEFAULT_SPEED_LIMIT_KMH = 30;
+    static final int[] SPEED_LIMIT_CHOICES_KMH = {0, 20, 30, 40, 50, 60};
+    private static final long SPEED_POLL_MS = 2_000L;
+    /** Resume this far below the limit, so hovering around it does not flap. */
+    private static final double SPEED_HYSTERESIS_KMH = 2.0;
 
     /**
      * Held only long enough to outlive a sound. The old code acquired with no
@@ -127,6 +140,10 @@ public class DoorSoundService extends Service {
     private int loopPattern = -1;
     private int loopGapMs = 1000;
 
+    private Object speedDevice;
+    private Method speedMethod;
+    private boolean speedErrorLogged = false;
+
     private HandlerThread ioThread;
     private Handler io;
     /**
@@ -146,6 +163,7 @@ public class DoorSoundService extends Service {
     /** Method reference, not an anonymous class: d8 8.2.2 cannot dex those. */
     private final Runnable pollTick = this::pollAndReschedule;
     private final Runnable loopKeepAlive = this::loopKeepAliveTick;
+    private final Runnable speedTick = this::speedCheck;
 
     public static boolean isRunning() {
         return sRunning;
@@ -211,6 +229,7 @@ public class DoorSoundService extends Service {
     public void onDestroy() {
         sRunning = false;
         sLoopActive = false;
+        sLoopPausedBySpeed = false;
         if (mainHandler != null) {
             mainHandler.removeCallbacks(loopKeepAlive);
         }
@@ -246,16 +265,25 @@ public class DoorSoundService extends Service {
                 .putInt(KEY_LOOP_GAP_MS, loopGapMs)
                 .apply();
         sLoopActive = true;
+        sLoopPausedBySpeed = false;
         acquireWakeLock();
         avasPlayer.playLoop(loopPattern, loopGapMs);
         mainHandler.removeCallbacks(loopKeepAlive);
         mainHandler.postDelayed(loopKeepAlive, LOOP_KEEPALIVE_MS);
         log("loop: started, pattern=" + loopPattern + " gap=" + loopGapMs + "ms");
+        if (io != null) {
+            io.removeCallbacks(speedTick);
+            io.post(speedTick);
+        }
     }
 
     private void stopLoop() {
         boolean wasActive = sLoopActive;
         sLoopActive = false;
+        sLoopPausedBySpeed = false;
+        if (io != null) {
+            io.removeCallbacks(speedTick);
+        }
         mainHandler.removeCallbacks(loopKeepAlive);
         SharedPreferences prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
         prefs.edit().putBoolean(KEY_LOOP_ON, false).apply();
@@ -276,11 +304,84 @@ public class DoorSoundService extends Service {
             return;
         }
         acquireWakeLock();
-        if (avasPlayer != null && !avasPlayer.isPlaying()) {
+        if (avasPlayer != null && !avasPlayer.isPlaying() && !sLoopPausedBySpeed) {
             log("loop: player was not running, restarting");
             avasPlayer.playLoop(loopPattern, loopGapMs);
         }
         mainHandler.postDelayed(loopKeepAlive, LOOP_KEEPALIVE_MS);
+    }
+
+    // ------------------------------------------------------------- speed limit
+
+    /** io thread. Reads the speed and leaves the decision to the main thread. */
+    private void speedCheck() {
+        if (!sLoopActive) {
+            return;
+        }
+        int limit = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+                .getInt(KEY_SPEED_LIMIT, DEFAULT_SPEED_LIMIT_KMH);
+        if (limit > 0) {
+            double kmh = readSpeedKmh();
+            sLastSpeedKmh = kmh;
+            if (kmh >= 0) {
+                mainHandler.post(() -> applySpeed(kmh, limit));
+            }
+        } else if (sLoopPausedBySpeed) {
+            mainHandler.post(() -> applySpeed(0, 0));
+        }
+        io.removeCallbacks(speedTick);
+        io.postDelayed(speedTick, SPEED_POLL_MS);
+    }
+
+    /** main thread. Silences the loop above the limit and brings it back below it. */
+    private void applySpeed(double kmh, int limit) {
+        if (!sLoopActive || avasPlayer == null) {
+            sLoopPausedBySpeed = false;
+            return;
+        }
+        if (limit <= 0) {
+            if (sLoopPausedBySpeed) {
+                sLoopPausedBySpeed = false;
+                avasPlayer.playLoop(loopPattern, loopGapMs);
+                log("loop: speed limit switched off, resumed");
+            }
+            return;
+        }
+        if (!sLoopPausedBySpeed && kmh >= limit) {
+            sLoopPausedBySpeed = true;
+            avasPlayer.stop();
+            log("loop: paused at " + Math.round(kmh) + " km/h (limit " + limit + ")");
+        } else if (sLoopPausedBySpeed && kmh < limit - SPEED_HYSTERESIS_KMH) {
+            sLoopPausedBySpeed = false;
+            avasPlayer.playLoop(loopPattern, loopGapMs);
+            log("loop: resumed at " + Math.round(kmh) + " km/h (limit " + limit + ")");
+        }
+    }
+
+    /**
+     * io thread. Reflection on purpose: the speed class is not among the stubs
+     * this app compiles against. Returns a negative number when the speed
+     * cannot be read, and the loop then simply keeps playing.
+     */
+    private double readSpeedKmh() {
+        try {
+            if (speedMethod == null) {
+                Class<?> cls = Class.forName("android.hardware.bydauto.speed.BYDAutoSpeedDevice");
+                Method getInstance = cls.getMethod("getInstance", Context.class);
+                speedDevice = getInstance.invoke(null, new BydPermissionContext(this));
+                speedMethod = cls.getMethod("getCurrentSpeed");
+                log("speed: device ready");
+            }
+            Object result = speedMethod.invoke(speedDevice);
+            return Math.abs(((Number) result).doubleValue());
+        } catch (Throwable t) {
+            speedMethod = null;
+            if (!speedErrorLogged) {
+                speedErrorLogged = true;
+                log("speed: cannot read: " + t);
+            }
+            return -1;
+        }
     }
 
     // ------------------------------------------------------------ notification

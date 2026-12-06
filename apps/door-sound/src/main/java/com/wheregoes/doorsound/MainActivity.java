@@ -58,6 +58,7 @@ public class MainActivity extends Activity {
 
     private Button loopButton;
     private Button loopGapButton;
+    private Button loopSpeedButton;
     private Spinner loopSpinner;
 
     private final View[] insideCards = new View[SoundEvent.VALUES.length];
@@ -206,6 +207,14 @@ public class MainActivity extends Activity {
         gp.leftMargin = space;
         panel.addView(loopGapButton, gp);
 
+        loopSpeedButton = new Button(this);
+        loopSpeedButton.setOnClickListener(v -> cycleSpeedLimit());
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        sp.leftMargin = space;
+        panel.addView(loopSpeedButton, sp);
+
         loopButton = new Button(this);
         loopButton.setOnClickListener(v -> toggleLoop());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -273,17 +282,47 @@ public class MainActivity extends Activity {
         updateLoopLabels();
     }
 
+    private int speedLimitKmh() {
+        return prefs.getInt(DoorSoundService.KEY_SPEED_LIMIT,
+                DoorSoundService.DEFAULT_SPEED_LIMIT_KMH);
+    }
+
+    /** The running service reads this value on its next speed check, so no intent is needed. */
+    private void cycleSpeedLimit() {
+        int[] choices = DoorSoundService.SPEED_LIMIT_CHOICES_KMH;
+        int current = speedLimitKmh();
+        int next = choices[0];
+        for (int i = 0; i < choices.length; i++) {
+            if (choices[i] == current) {
+                next = choices[(i + 1) % choices.length];
+                break;
+            }
+        }
+        prefs.edit().putInt(DoorSoundService.KEY_SPEED_LIMIT, next).apply();
+        updateLoopLabels();
+    }
+
     /** The service flips its flag a moment after the intent arrives. */
     private void refreshLoopLabelsSoon() {
         refreshHandler.postDelayed(this::updateLoopLabels, 700);
     }
 
     private void updateLoopLabels() {
-        if (loopButton == null || loopGapButton == null) {
+        if (loopButton == null || loopGapButton == null || loopSpeedButton == null) {
             return;
         }
-        loopButton.setText(loopRunning() ? "■ Стоп" : "▶ Играть постоянно");
+        if (!loopRunning()) {
+            loopButton.setText("▶ Играть постоянно");
+        } else if (DoorSoundService.sLoopPausedBySpeed) {
+            loopButton.setText("■ Стоп (тихо: скорость)");
+        } else {
+            loopButton.setText("■ Стоп");
+        }
         loopGapButton.setText("Пауза " + (loopGapMs() / 1000f) + " с");
+        int limit = speedLimitKmh();
+        loopSpeedButton.setText(limit <= 0
+                ? "Без лимита скорости"
+                : "Тихо с " + limit + " км/ч");
     }
 
     // ------------------------------------------------------- parked-watch + autostart
