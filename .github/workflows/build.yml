@@ -1,0 +1,38 @@
+name: Build Door Sound
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'apps/door-sound/**'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Keep signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: keystore
+          key: byd-apps-keystore-v1
+      - name: Get android.jar API 29
+        run: |
+          mkdir -p "$HOME/.local/share/android/platform-29"
+          curl -fsSL -o /tmp/platform-29.zip https://dl.google.com/android/repository/platform-29_r05.zip
+          unzip -oj /tmp/platform-29.zip android-10/android.jar -d "$HOME/.local/share/android/platform-29"
+      - name: Add build tools to PATH
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          echo "$BT" >> $GITHUB_PATH
+      - name: Build
+        run: |
+          cd apps/door-sound
+          chmod +x build.sh ../common/build-common.sh
+          ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: door-sound-apk
+          path: apps/door-sound/build/*.apk
